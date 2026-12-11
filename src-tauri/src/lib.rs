@@ -1,14 +1,13 @@
-use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read, Write};
-use std::path::{Path, PathBuf};
-use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
-use tauri_plugin_fs::{FsExt, OpenOptions};
-use zip::write::SimpleFileOptions;
+use tauri::AppHandle;
+#[cfg(target_os = "android")]
+use tauri::Manager;
+#[cfg(target_os = "android")]
+use tauri_plugin_fs::FsExt;
 use zip::{ZipArchive, ZipWriter};
 
 const SETTINGS: &str = "word/settings.xml";
@@ -17,13 +16,12 @@ const SETTINGS: &str = "word/settings.xml";
 struct ProcessOptions {
     check_only: bool,
     also_untrack: bool,
-    backup: bool,
 }
 
 struct ProcessOutcome {
     removed: usize,
     untracked: usize,
-    backup_path: Option<PathBuf>,
+    output: Option<OutputFile>,
 }
 
 #[derive(Serialize)]
@@ -35,97 +33,105 @@ struct FileResult {
     message: String,
     removed: usize,
     untracked: usize,
-    backup_path: Option<String>,
+    output: Option<OutputFile>,
 }
 
-/// 查找指定本地名称的 XML 元素，兼容任意命名空间前缀。
-fn find_element(xml: &str, local: &str) -> Option<(usize, usize)> {
-    let bytes = xml.as_bytes();
-    let mut from = 0usize;
+#[derive(Serialize, Deserialize)]
+struct OutputFile {
+    name: String,
+    path: String,
+}
 
-    while let Some(relative) = xml[from..].find('<') {
-        let start = from + relative;
-        let mut index = start + 1;
-        if index < bytes.len() && bytes[index] == b'/' {
-            from = start + 1;
-            continue;
-        }
+fn word_namespace(namespace: &quick_xml::name::ResolveResult<'_>) -> bool {
+    use quick_xml::name::{Namespace, ResolveResult};
+    matches!(
+        namespace,
+        ResolveResult::Bound(Namespace(
+            "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                | "http://purl.oclc.org/ooxml/wordprocessingml/main"
+        ))
+    )
+}
 
-        let name_start = index;
-        while index < bytes.len()
-            && (bytes[index].is_ascii_alphanumeric()
-                || matches!(bytes[index], b'_' | b':' | b'-' | b'.'))
-        {
-            index += 1;
-        }
-        if index == name_start {
-            from = start + 1;
-            continue;
-        }
+/// Preserve the original XML bytes outside the settings we remove.
+fn edit_settings(xml: &str, also_untrack: bool) -> Result<(String, usize, usize), String> {
+    use quick_xml::{NsReader, events::Event};
 
-        let name = &xml[name_start..index];
-        if name.rsplit(':').next() != Some(local) {
-            from = start + 1;
-            continue;
-        }
+    let mut reader = NsReader::from_str(xml);
+    let mut depth = 0;
+    let mut has_root = false;
+    let mut open_removal = None;
+    let mut ranges = Vec::new();
+    let mut removed = 0;
+    let mut untracked = 0;
 
-        // 属性值中也可能出现 >，扫描时需要跳过引号。
-        let mut quote = 0u8;
-        let mut cursor = index;
-        while cursor < bytes.len() {
-            let byte = bytes[cursor];
-            if quote != 0 {
-                if byte == quote {
-                    quote = 0;
+    loop {
+        let start = reader.buffer_position() as usize;
+        let (namespace, event) = reader
+            .read_resolved_event()
+            .map_err(|error| error.to_string())?;
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag) => {
+                let is_word = word_namespace(&namespace);
+                if depth == 0 {
+                    if has_root || !is_word || tag.local_name().as_ref() != "settings" {
+                        return Err("找不到有效的 Word 设置根元素".into());
+                    }
+                    has_root = true;
+                } else if depth == 1 && is_word {
+                    let (attribute, default, count) = match tag.local_name().as_ref() {
+                        "documentProtection" => ("enforcement", false, &mut removed),
+                        "trackRevisions" if also_untrack => ("val", true, &mut untracked),
+                        _ => ("", false, &mut removed),
+                    };
+                    if !attribute.is_empty() {
+                        let mut enabled = default;
+                        for item in tag.attributes() {
+                            let item = item.map_err(|error| error.to_string())?;
+                            let (ns, local) = reader.resolver().resolve_attribute(item.key);
+                            if word_namespace(&ns) && local.as_ref() == attribute {
+                                let value = item
+                                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                    .map_err(|error| error.to_string())?;
+                                enabled = !matches!(value.as_ref(), "0" | "false" | "off");
+                            }
+                        }
+                        if enabled {
+                            *count += 1;
+                            if matches!(event, Event::Empty(_)) {
+                                ranges.push(start..reader.buffer_position() as usize);
+                            } else {
+                                open_removal = Some(start);
+                            }
+                        }
+                    }
                 }
-            } else if byte == b'"' || byte == b'\'' {
-                quote = byte;
-            } else if byte == b'>' {
-                break;
+                if matches!(event, Event::Start(_)) {
+                    depth += 1;
+                }
             }
-            cursor += 1;
+            Event::End(_) => {
+                depth -= 1;
+                if depth == 1
+                    && let Some(start) = open_removal.take()
+                {
+                    ranges.push(start..reader.buffer_position() as usize);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
         }
-        if cursor >= bytes.len() {
-            return None;
-        }
-
-        let mut content_end = cursor;
-        while content_end > index && bytes[content_end - 1].is_ascii_whitespace() {
-            content_end -= 1;
-        }
-        let self_closing = content_end > index && bytes[content_end - 1] == b'/';
-        let end = if self_closing {
-            cursor + 1
-        } else {
-            let closing_tag = format!("</{name}>");
-            let relative_close = xml.get(cursor + 1..)?.find(&closing_tag)?;
-            cursor + 1 + relative_close + closing_tag.len()
-        };
-        return Some((start, end));
     }
-    None
-}
 
-fn strip_all(xml: &str, local: &str) -> (String, usize) {
-    let mut output = xml.to_string();
-    let mut count = 0;
-    while let Some((start, end)) = find_element(&output, local) {
-        output.replace_range(start..end, "");
-        count += 1;
+    if !has_root || depth != 0 {
+        return Err("Word 设置 XML 不完整".into());
     }
-    (output, count)
-}
 
-fn backup_path(path: &Path) -> PathBuf {
-    let mut value: OsString = path.as_os_str().to_os_string();
-    value.push(".bak");
-    PathBuf::from(value)
-}
-
-fn temp_path(path: &Path) -> PathBuf {
-    let mut value: OsString = path.as_os_str().to_os_string();
-    value.push(".docx-unprotect.tmp");
-    PathBuf::from(value)
+    let mut output = xml.to_owned();
+    for range in ranges.into_iter().rev() {
+        output.replace_range(range, "");
+    }
+    Ok((output, removed, untracked))
 }
 
 struct TransformedDocument {
@@ -138,36 +144,26 @@ struct TransformedDocument {
 fn transform_document(data: &[u8], options: ProcessOptions) -> Result<TransformedDocument, String> {
     let mut archive = ZipArchive::new(Cursor::new(data))
         .map_err(|error| format!("不是有效的 DOCX/ZIP 文件：{error}"))?;
-    let mut entries: Vec<(String, Vec<u8>, SimpleFileOptions)> = Vec::new();
-    let mut settings_index = None;
-
-    for index in 0..archive.len() {
-        let mut entry = archive
-            .by_index(index)
-            .map_err(|error| format!("读取第 {index} 个条目失败：{error}"))?;
-        let name = entry.name().to_string();
-        let entry_options = entry.options();
-        let mut data = Vec::new();
-        entry
-            .read_to_end(&mut data)
-            .map_err(|error| format!("解压条目 {name} 失败：{error}"))?;
-        if name == SETTINGS {
-            settings_index = Some(entries.len());
+    let mut settings = String::new();
+    let settings_index = match archive.index_for_name(SETTINGS) {
+        Some(index) => index,
+        None if archive.index_for_name("word/document.xml").is_some() => {
+            return Ok(TransformedDocument {
+                data: None,
+                removed: 0,
+                untracked: 0,
+            });
         }
-        entries.push((name, data, entry_options));
-    }
-
-    let index = settings_index.ok_or_else(|| format!("缺少 {SETTINGS}，可能不是标准 DOCX"))?;
-    let xml = std::str::from_utf8(&entries[index].1)
-        .map_err(|error| format!("{SETTINGS} 不是合法 UTF-8：{error}"))?;
-    let (mut new_xml, removed) = strip_all(xml, "documentProtection");
-    let untracked = if options.also_untrack {
-        let (stripped, count) = strip_all(&new_xml, "trackRevisions");
-        new_xml = stripped;
-        count
-    } else {
-        0
+        None => return Err("找不到 Word 文档内容".into()),
     };
+    archive
+        .by_index(settings_index)
+        .map_err(|error| format!("读取 {SETTINGS} 失败：{error}"))?
+        .read_to_string(&mut settings)
+        .map_err(|error| format!("读取 {SETTINGS} 失败：{error}"))?;
+    let (new_xml, removed, untracked) =
+        edit_settings(&settings, options.also_untrack && !options.check_only)
+            .map_err(|error| format!("文档设置 XML 无效：{error}"))?;
 
     if options.check_only || (removed == 0 && untracked == 0) {
         return Ok(TransformedDocument {
@@ -177,20 +173,26 @@ fn transform_document(data: &[u8], options: ProcessOptions) -> Result<Transforme
         });
     }
 
-    if find_element(&new_xml, "documentProtection").is_some() {
-        return Err("保护元素未能完全移除，已中止".to_string());
-    }
-    entries[index].1 = new_xml.into_bytes();
-
-    let output = Cursor::new(Vec::new());
-    let mut writer = ZipWriter::new(output);
-    for (name, data, entry_options) in &entries {
-        writer
-            .start_file(name, *entry_options)
-            .map_err(|error| format!("写入条目 {name} 失败：{error}"))?;
-        writer
-            .write_all(data)
-            .map_err(|error| format!("写入条目 {name} 内容失败：{error}"))?;
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..archive.len() {
+        if index == settings_index {
+            let entry = archive
+                .by_index(index)
+                .map_err(|error| format!("读取 {SETTINGS} 失败：{error}"))?;
+            writer
+                .start_file(SETTINGS, entry.options())
+                .map_err(|error| format!("写入 {SETTINGS} 失败：{error}"))?;
+            writer
+                .write_all(new_xml.as_bytes())
+                .map_err(|error| format!("写入 {SETTINGS} 失败：{error}"))?;
+        } else {
+            let entry = archive
+                .by_index_raw(index)
+                .map_err(|error| format!("读取第 {index} 个条目失败：{error}"))?;
+            writer
+                .raw_copy_file(entry)
+                .map_err(|error| format!("复制第 {index} 个条目失败：{error}"))?;
+        }
     }
     let output = writer
         .finish()
@@ -203,118 +205,209 @@ fn transform_document(data: &[u8], options: ProcessOptions) -> Result<Transforme
     })
 }
 
-fn process_document(path: &Path, options: ProcessOptions) -> Result<ProcessOutcome, String> {
-    if !path.is_file() {
-        return Err("不是有效文件".to_string());
-    }
-
-    let original = fs::read(path).map_err(|error| format!("打开失败：{error}"))?;
-    let transformed = transform_document(&original, options)?;
-    let Some(data) = transformed.data else {
-        return Ok(ProcessOutcome {
-            removed: transformed.removed,
-            untracked: transformed.untracked,
-            backup_path: None,
-        });
-    };
-
-    let saved_backup = if options.backup {
-        let destination = backup_path(path);
-        fs::write(&destination, &original).map_err(|error| format!("备份失败：{error}"))?;
-        Some(destination)
-    } else {
-        None
-    };
-
-    let temporary = temp_path(path);
-    fs::write(&temporary, data).map_err(|error| format!("创建临时文件失败：{error}"))?;
-    fs::rename(&temporary, path)
-        .map_err(|error| format!("替换原文件失败（如已启用，备份仍可用）：{error}"))?;
-
-    Ok(ProcessOutcome {
-        removed: transformed.removed,
-        untracked: transformed.untracked,
-        backup_path: saved_backup,
-    })
+fn output_stem(name: &str) -> String {
+    let filename = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|stem| stem.to_str());
+    let cleaned: String = stem
+        .unwrap_or("文档")
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"<>:"|?*"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    format!("{}-已解锁", cleaned.trim_end_matches([' ', '.']))
 }
 
-fn process_android_document(
-    app: &AppHandle,
-    uri: &str,
-    options: ProcessOptions,
-) -> Result<ProcessOutcome, String> {
-    let file_path = tauri_plugin_fs::FilePath::from_str(uri)
-        .map_err(|_| "无法识别 Android 文件 URI".to_string())?;
-    let original = app
-        .fs()
-        .read(file_path.clone())
-        .map_err(|error| format!("读取所选文档失败：{error}"))?;
-    let transformed = transform_document(&original, options)?;
-    let Some(data) = transformed.data else {
-        return Ok(ProcessOutcome {
-            removed: transformed.removed,
-            untracked: transformed.untracked,
-            backup_path: None,
+#[cfg_attr(target_os = "android", allow(dead_code))]
+fn write_desktop_copy(directory: &Path, stem: &str, data: &[u8]) -> Result<OutputFile, String> {
+    for number in 1.. {
+        let name = if number == 1 {
+            format!("{stem}.docx")
+        } else {
+            format!("{stem} ({number}).docx")
+        };
+        let target = directory.join(&name);
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) if target.is_dir() => continue,
+            Err(error) => return Err(format!("创建副本失败：{error}")),
+        };
+        let result = file.write_all(data).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(error) = result {
+            return match fs::remove_file(&target) {
+                Ok(()) => Err(format!("保存副本失败：{error}")),
+                Err(cleanup) => Err(format!(
+                    "保存副本失败：{error}。无法移除未完成的副本 {name}：{cleanup}"
+                )),
+            };
+        }
+        return Ok(OutputFile {
+            name,
+            path: target.to_string_lossy().into_owned(),
         });
-    };
+    }
+    unreachable!()
+}
 
-    let saved_backup = if options.backup {
-        let directory = app
-            .path()
-            .app_data_dir()
-            .map_err(|error| format!("获取应用数据目录失败：{error}"))?
-            .join("backups");
-        fs::create_dir_all(&directory).map_err(|error| format!("创建备份目录失败：{error}"))?;
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "系统时间无效，无法创建备份".to_string())?
-            .as_nanos();
-        let destination = directory.join(format!("document-{unique}.docx.bak"));
-        fs::write(&destination, &original).map_err(|error| format!("备份失败：{error}"))?;
-        Some(destination)
+#[cfg(target_os = "android")]
+struct AndroidOutput(tauri::plugin::PluginHandle<tauri::Wry>);
+
+#[tauri::command]
+async fn select_output_directory(app: AppHandle) -> Result<Option<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        #[derive(Deserialize)]
+        struct Selection {
+            path: Option<String>,
+        }
+        app.state::<AndroidOutput>()
+            .0
+            .run_mobile_plugin_async::<Selection>("pickDirectory", ())
+            .await
+            .map(|selection| selection.path)
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        app.dialog()
+            .file()
+            .set_title("选择解锁副本的输出文件夹")
+            .pick_folder(move |folder| {
+                let _ = send.send(folder.map(|folder| folder.to_string()));
+            });
+        tauri::async_runtime::spawn_blocking(move || receive.recv())
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn read_document(_app: &AppHandle, path: &str) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "android")]
+    if path.starts_with("content://") {
+        let file_path: tauri_plugin_fs::FilePath = path
+            .parse()
+            .map_err(|_| "无法识别 Android 文件 URI".to_string())?;
+        return _app
+            .fs()
+            .read(file_path)
+            .map_err(|error| format!("读取所选文档失败：{error}"));
+    }
+    fs::read(path).map_err(|error| format!("打开失败：{error}"))
+}
+
+#[cfg(target_os = "android")]
+fn write_android_copy(
+    app: &AppHandle,
+    tree: &str,
+    document: &SelectedDocument,
+    data: &[u8],
+) -> Result<OutputFile, String> {
+    let plugin = &app.state::<AndroidOutput>().inner().0;
+    #[derive(Deserialize)]
+    struct DocumentName {
+        name: Option<String>,
+    }
+    let source_name = if document.path.starts_with("content://") {
+        plugin
+            .run_mobile_plugin::<DocumentName>(
+                "documentName",
+                serde_json::json!({ "uri": document.path }),
+            )
+            .ok()
+            .and_then(|response| response.name)
     } else {
         None
     };
+    let output: OutputFile = plugin
+        .run_mobile_plugin(
+            "createCopy",
+            serde_json::json!({
+                "tree": tree,
+                "stem": output_stem(source_name.as_deref().unwrap_or(&document.name)),
+            }),
+        )
+        .map_err(|error| format!("创建副本失败：{error}"))?;
 
-    let mut write_options = OpenOptions::new();
-    write_options
-        .read(false)
-        .write(true)
-        .truncate(true);
-    let mut file = app
-        .fs()
-        .open(file_path, write_options)
-        .map_err(|error| format!("所选文档没有写入权限：{error}"))?;
-    file.write_all(&data)
-        .map_err(|error| format!("写回所选文档失败：{error}"))?;
-    file.sync_all()
-        .map_err(|error| format!("保存所选文档失败：{error}"))?;
-
-    Ok(ProcessOutcome {
-        removed: transformed.removed,
-        untracked: transformed.untracked,
-        backup_path: saved_backup,
-    })
+    let write = || -> Result<(), String> {
+        let path: tauri_plugin_fs::FilePath = output
+            .path
+            .parse()
+            .map_err(|_| "无法识别副本 URI".to_string())?;
+        let mut options = tauri_plugin_fs::OpenOptions::new();
+        options.read(false).write(true);
+        let mut file = app
+            .fs()
+            .open(path, options)
+            .map_err(|error| error.to_string())?;
+        file.write_all(data).map_err(|error| error.to_string())
+    };
+    if let Err(error) = write() {
+        return match plugin
+            .run_mobile_plugin::<()>("deleteCopy", serde_json::json!({ "uri": output.path }))
+        {
+            Ok(()) => Err(format!("保存副本失败：{error}")),
+            Err(cleanup) => Err(format!(
+                "保存副本失败：{error}。无法移除未完成的副本 {}：{cleanup}",
+                output.name
+            )),
+        };
+    }
+    Ok(output)
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SelectedDocument {
     path: String,
     name: String,
 }
 
-fn process_for_ui(
-    app: &AppHandle,
+fn process_batch(
+    documents: &[SelectedDocument],
+    options: ProcessOptions,
+    read: impl Fn(&str) -> Result<Vec<u8>, String>,
+    save: impl Fn(&SelectedDocument, &[u8]) -> Result<OutputFile, String>,
+) -> Vec<FileResult> {
+    documents
+        .iter()
+        .map(|document| {
+            let result = read(&document.path).and_then(|data| {
+                let transformed = transform_document(&data, options)?;
+                let output = transformed
+                    .data
+                    .as_deref()
+                    .map(|data| save(document, data))
+                    .transpose()?;
+                Ok(ProcessOutcome {
+                    removed: transformed.removed,
+                    untracked: transformed.untracked,
+                    output,
+                })
+            });
+            file_result(document, options, result)
+        })
+        .collect()
+}
+
+fn file_result(
     document: &SelectedDocument,
     options: ProcessOptions,
+    result: Result<ProcessOutcome, String>,
 ) -> FileResult {
-    let result = if document.path.starts_with("content://") {
-        process_android_document(app, &document.path, options)
-    } else {
-        process_document(Path::new(&document.path), options)
-    };
-
     match result {
         Ok(outcome) => {
             let (status, message) = if options.check_only {
@@ -336,7 +429,7 @@ fn process_for_ui(
                 };
                 ("modified", message)
             } else {
-                ("unprotected", "无需修改，未发现限制编辑".to_string())
+                ("skipped", "无需处理".to_string())
             };
 
             FileResult {
@@ -346,9 +439,7 @@ fn process_for_ui(
                 message,
                 removed: outcome.removed,
                 untracked: outcome.untracked,
-                backup_path: outcome
-                    .backup_path
-                    .map(|value| value.to_string_lossy().into_owned()),
+                output: outcome.output,
             }
         }
         Err(error) => FileResult {
@@ -358,7 +449,7 @@ fn process_for_ui(
             message: error,
             removed: 0,
             untracked: 0,
-            backup_path: None,
+            output: None,
         },
     }
 }
@@ -369,22 +460,33 @@ async fn process_documents(
     documents: Vec<SelectedDocument>,
     check_only: bool,
     also_untrack: bool,
-    backup: bool,
+    output_directory: Option<String>,
 ) -> Result<Vec<FileResult>, String> {
     if documents.is_empty() {
         return Err("请先选择 DOCX 文件".to_string());
+    }
+
+    if !check_only && output_directory.is_none() {
+        return Err("请选择输出文件夹".into());
     }
 
     tauri::async_runtime::spawn_blocking(move || {
         let options = ProcessOptions {
             check_only,
             also_untrack,
-            backup,
         };
-        documents
-            .iter()
-            .map(|document| process_for_ui(&app, document, options))
-            .collect()
+        process_batch(
+            &documents,
+            options,
+            |path| read_document(&app, path),
+            |document, data| {
+                let directory = output_directory.as_deref().ok_or("请选择输出文件夹")?;
+                #[cfg(target_os = "android")]
+                return write_android_copy(&app, directory, document, data);
+                #[cfg(not(target_os = "android"))]
+                write_desktop_copy(Path::new(directory), &output_stem(&document.name), data)
+            },
+        )
     })
     .await
     .map_err(|error| format!("处理任务中断：{error}"))
@@ -392,11 +494,28 @@ async fn process_documents(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(
+        tauri::plugin::Builder::<_, ()>::new("android-output")
+            .setup(|app, api| {
+                app.manage(AndroidOutput(api.register_android_plugin(
+                    "com.unicom.docx_unprotect",
+                    "OutputPlugin",
+                )?));
+                Ok(())
+            })
+            .build(),
+    );
+
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![process_documents])
+        .invoke_handler(tauri::generate_handler![
+            process_documents,
+            select_output_directory
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -404,110 +523,171 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::File;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use zip::write::SimpleFileOptions;
 
-    #[test]
-    fn strips_namespaced_and_paired_elements() {
-        let xml = r#"<w:settings><w14:documentProtection w:edit="readOnly"/><w:trackRevisions></w:trackRevisions><w:other data="a>b"/></w:settings>"#;
-        let (without_protection, removed) = strip_all(xml, "documentProtection");
-        let (without_tracking, untracked) = strip_all(&without_protection, "trackRevisions");
+    const WORD_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    const BODY: &[u8] = b"<w:document/>";
 
-        assert_eq!(removed, 1);
-        assert_eq!(untracked, 1);
-        assert_eq!(
-            without_tracking,
-            r#"<w:settings><w:other data="a>b"/></w:settings>"#
-        );
+    fn settings(contents: &str) -> String {
+        format!(
+            r#"<w:settings xmlns:w="{WORD_NS}" xmlns:other="urn:other">{contents}</w:settings>"#
+        )
+    }
+
+    fn docx(contents: Option<&str>) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file("word/document.xml", options).unwrap();
+        writer.write_all(BODY).unwrap();
+        if let Some(contents) = contents {
+            writer.start_file(SETTINGS, options).unwrap();
+            writer.write_all(settings(contents).as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
     }
 
     #[test]
-    fn check_preserves_file_and_modify_creates_backup() {
+    fn removes_enabled_word_settings_only() {
+        let retained = r#"<!-- <w:documentProtection w:enforcement="1"/> --><other:documentProtection/><w:documentProtection w:enforcement="0"/><w:other data="a>b"/>"#;
+        let xml = settings(&format!(
+            r#"{retained}<w:documentProtection w:enforcement="true"></w:documentProtection><w:trackRevisions/>"#
+        ));
+        let (output, removed, untracked) = edit_settings(&xml, true).unwrap();
+        assert_eq!((removed, untracked), (1, 1));
+        assert_eq!(output, settings(retained));
+        let disabled_tracking = settings(r#"<w:trackRevisions w:val="off"/>"#);
+        assert_eq!(
+            edit_settings(&disabled_tracking, true).unwrap(),
+            (disabled_tracking, 0, 0)
+        );
+        assert!(edit_settings(&xml[..xml.len() - "</w:settings>".len()], true).is_err());
+    }
+
+    #[test]
+    fn batch_exports_only_changes_and_continues_after_failures() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("system clock should be valid")
+            .unwrap()
             .as_nanos();
         let directory =
             std::env::temp_dir().join(format!("docx-unprotect-{}-{unique}", std::process::id()));
-        fs::create_dir_all(&directory).expect("test directory should be created");
-        let path = directory.join("protected.docx");
-        let settings = r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="urn:test"><w:documentProtection w:edit="readOnly"/><w:trackRevisions/></w:settings>"#;
+        fs::create_dir(&directory).unwrap();
 
-        let output = File::create(&path).expect("test document should be created");
-        let mut writer = ZipWriter::new(output);
-        writer
-            .start_file(SETTINGS, SimpleFileOptions::default())
-            .expect("settings entry should be created");
-        writer
-            .write_all(settings.as_bytes())
-            .expect("settings should be written");
-        writer
-            .start_file("word/document.xml", SimpleFileOptions::default())
-            .expect("document entry should be created");
-        writer
-            .write_all(b"<w:document/>")
-            .expect("document should be written");
-        writer.finish().expect("test DOCX should be finalized");
-        let original = fs::read(&path).expect("original DOCX should be read");
+        let protected = docx(Some(
+            r#"<w:documentProtection w:edit="readOnly" w:enforcement="1"/>"#,
+        ));
+        let unchanged = docx(Some(r#"<w:documentProtection w:enforcement="0"/>"#));
+        let tracking = docx(Some("<w:trackRevisions/>"));
+        let no_settings = docx(None);
+        let paths = [
+            "first",
+            "bad",
+            "unchanged",
+            "missing-settings",
+            "write-failure",
+            "second",
+            "tracking",
+        ];
+        let documents: Vec<_> = paths
+            .iter()
+            .map(|path| SelectedDocument {
+                path: (*path).into(),
+                name: if *path == "tracking" {
+                    "修订.docx"
+                } else {
+                    "报告.docx"
+                }
+                .into(),
+            })
+            .collect();
+        for (path, data) in paths.iter().zip([
+            &protected[..],
+            &b"invalid"[..],
+            &unchanged,
+            &no_settings,
+            &protected,
+            &protected,
+            &tracking,
+        ]) {
+            fs::write(directory.join(path), data).unwrap();
+        }
+        let read = |path: &str| fs::read(directory.join(path)).map_err(|error| error.to_string());
+        let existing = directory.join("报告-已解锁.docx");
+        fs::write(&existing, b"existing").unwrap();
 
-        let checked = process_document(
-            &path,
+        let detected = process_batch(
+            &documents,
             ProcessOptions {
                 check_only: true,
-                also_untrack: false,
-                backup: true,
+                also_untrack: true,
             },
-        )
-        .expect("check should succeed");
-        assert_eq!(checked.removed, 1);
-        assert_eq!(fs::read(&path).expect("DOCX should be read"), original);
-        assert!(!backup_path(&path).exists());
+            read,
+            |_, _| panic!("detection must never save"),
+        );
+        assert_eq!(detected[0].status, "protected");
+        assert_eq!(detected[1].status, "failed");
+        assert_eq!(detected[2].status, "unprotected");
+        assert_eq!(detected[3].status, "unprotected");
 
-        let modified = process_document(
-            &path,
+        let results = process_batch(
+            &documents,
             ProcessOptions {
                 check_only: false,
                 also_untrack: true,
-                backup: true,
             },
-        )
-        .expect("modification should succeed");
-        assert_eq!(modified.removed, 1);
-        assert_eq!(modified.untracked, 1);
-        assert_eq!(
-            fs::read(backup_path(&path)).expect("backup should be read"),
-            original
-        );
-
-        let file = File::open(&path).expect("modified DOCX should open");
-        let mut archive = ZipArchive::new(file).expect("modified DOCX should be valid");
-        let mut new_settings = String::new();
-        archive
-            .by_name(SETTINGS)
-            .expect("settings should exist")
-            .read_to_string(&mut new_settings)
-            .expect("settings should be readable");
-        assert!(!new_settings.contains("documentProtection"));
-        assert!(!new_settings.contains("trackRevisions"));
-        assert!(new_settings.contains("<w:settings"));
-
-        let invalid_path = directory.join("invalid.docx");
-        fs::write(&invalid_path, b"not a zip archive").expect("invalid fixture should be written");
-        let invalid_original = fs::read(&invalid_path).expect("invalid fixture should be read");
-        let invalid_result = process_document(
-            &invalid_path,
-            ProcessOptions {
-                check_only: false,
-                also_untrack: false,
-                backup: true,
+            read,
+            |document, data| {
+                if document.path == "write-failure" {
+                    return Err("injected write failure".into());
+                }
+                write_desktop_copy(&directory, &output_stem(&document.name), data)
             },
         );
-        assert!(invalid_result.is_err());
         assert_eq!(
-            fs::read(&invalid_path).expect("invalid fixture should remain readable"),
-            invalid_original
+            results
+                .iter()
+                .map(|result| result.status.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "modified", "failed", "skipped", "skipped", "failed", "modified", "modified"
+            ]
         );
-        assert!(!backup_path(&invalid_path).exists());
+        assert_eq!(results[4].message, "injected write failure");
+        assert_eq!(
+            results[0].output.as_ref().unwrap().name,
+            "报告-已解锁 (2).docx"
+        );
+        assert_eq!(
+            results[5].output.as_ref().unwrap().name,
+            "报告-已解锁 (3).docx"
+        );
+        assert_eq!(results[6].output.as_ref().unwrap().name, "修订-已解锁.docx");
+        assert_eq!(fs::read(existing).unwrap(), b"existing");
+        assert_eq!(fs::read(directory.join("first")).unwrap(), protected);
+        assert_eq!(fs::read(directory.join("second")).unwrap(), protected);
+        assert_eq!(fs::read(directory.join("tracking")).unwrap(), tracking);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), paths.len() + 4);
 
-        fs::remove_dir_all(directory).expect("test directory should be removed");
+        for index in [0, 5, 6] {
+            let output = results[index].output.as_ref().unwrap();
+            let mut archive = ZipArchive::new(fs::File::open(&output.path).unwrap()).unwrap();
+            let mut xml = String::new();
+            archive
+                .by_name(SETTINGS)
+                .unwrap()
+                .read_to_string(&mut xml)
+                .unwrap();
+            assert_eq!(xml, settings(""));
+            let mut body = Vec::new();
+            archive
+                .by_name("word/document.xml")
+                .unwrap()
+                .read_to_end(&mut body)
+                .unwrap();
+            assert_eq!(body, BODY);
+        }
+        fs::remove_dir_all(directory).unwrap();
     }
 }

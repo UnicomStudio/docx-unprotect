@@ -73,20 +73,6 @@
             <span class="switch" aria-hidden="true"></span>
           </label>
 
-          <label class="option-card">
-            <span class="option-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none">
-                <path d="M12 3 4.5 6v5.5c0 4.6 3.2 7.8 7.5 9.5 4.3-1.7 7.5-4.9 7.5-9.5V6L12 3Z" />
-                <path d="m8.5 12 2.2 2.2 4.8-5" />
-              </svg>
-            </span>
-            <span class="option-copy">
-              <strong>创建原文件备份</strong>
-              <small>在同目录保存 .bak 副本，推荐开启</small>
-            </span>
-            <input id="create-backup" type="checkbox" checked />
-            <span class="switch" aria-hidden="true"></span>
-          </label>
         </section>
 
         <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
@@ -95,7 +81,7 @@
       <footer class="action-bar">
         <div class="action-summary">
           <strong id="selection-summary">尚未选择文件</strong>
-          <span id="action-hint">处理会直接修改原文件，请保留备份</span>
+          <span id="action-hint">解锁副本会保存到本批选择的文件夹</span>
         </div>
         <div class="action-buttons">
           <button class="button secondary" id="check-button" type="button" disabled>
@@ -111,7 +97,7 @@
               <rect x="5" y="10" width="14" height="11" rx="2" />
               <path d="M8.5 10V7a4.5 4.5 0 0 1 8.4-2.2M12 14v3" />
             </svg>
-            <span id="process-label">解除限制</span>
+            <span id="process-label">生成解锁副本</span>
           </button>
         </div>
       </footer>

@@ -10,7 +10,6 @@ const elements = {
   clearFiles: document.querySelector("#clear-files"),
   fileTemplate: document.querySelector("#file-item-template"),
   alsoUntrack: document.querySelector("#also-untrack"),
-  createBackup: document.querySelector("#create-backup"),
   checkButton: document.querySelector("#check-button"),
   processButton: document.querySelector("#process-button"),
   processLabel: document.querySelector("#process-label"),
@@ -22,7 +21,8 @@ const elements = {
 const statusLabels = {
   ready: "待处理",
   processing: "处理中",
-  modified: "已解除",
+  modified: "已保存",
+  skipped: "无需处理",
   protected: "有限制",
   unprotected: "无限制",
   failed: "失败",
@@ -51,7 +51,7 @@ function isDocxPath(path) {
 }
 
 function normalizedPath(path) {
-  return path.replace(/\//g, "\\").toLowerCase();
+  return /^[A-Za-z]:[\\/]/.test(path) ? path.replace(/\//g, "\\").toLowerCase() : path;
 }
 
 function showNotice(message, type = "success") {
@@ -89,10 +89,10 @@ function renderFiles() {
     badge.dataset.status = file.status;
 
     const message = item.querySelector(".file-message");
-    message.textContent = file.backupPath
-      ? `${file.message} · 备份：${fileName(file.backupPath)}`
+    message.textContent = file.output
+      ? `${file.message} · ${file.output.name}`
       : file.message;
-    message.title = file.backupPath ? `${file.message}\n${file.backupPath}` : file.message;
+    message.title = file.output ? `${file.message}\n${file.output.path}` : file.message;
 
     const removeButton = item.querySelector(".remove-file");
     removeButton.disabled = state.processing;
@@ -117,14 +117,12 @@ function updateSummary() {
   } else if (state.lastMode === "process") {
     const modifiedCount = state.files.filter((file) => file.status === "modified").length;
     const failedCount = state.files.filter((file) => file.status === "failed").length;
-    elements.selectionSummary.textContent = `处理完成：${modifiedCount} 个已修改，${failedCount} 个失败`;
+    elements.selectionSummary.textContent = `处理完成：${modifiedCount} 个已保存，${failedCount} 个失败`;
   } else {
     elements.selectionSummary.textContent = `已选择 ${state.files.length} 个 DOCX 文件`;
   }
 
-  elements.actionHint.textContent = elements.createBackup.checked
-    ? "处理会直接修改原文件，请保留备份"
-    : "备份已关闭，修改后无法通过本工具恢复";
+  elements.actionHint.textContent = "解锁副本会保存到本批选择的文件夹";
 }
 
 function renderControls() {
@@ -134,9 +132,8 @@ function renderControls() {
   elements.checkButton.disabled = noFiles || state.processing;
   elements.processButton.disabled = noFiles || state.processing;
   elements.alsoUntrack.disabled = state.processing;
-  elements.createBackup.disabled = state.processing;
   elements.processButton.classList.toggle("is-loading", state.processing);
-  elements.processLabel.textContent = state.processing ? "正在处理…" : "解除限制";
+  elements.processLabel.textContent = state.processing ? "正在处理…" : "生成解锁副本";
   updateSummary();
 }
 
@@ -167,7 +164,7 @@ function addFiles(paths) {
       name: fileName(path),
       status: "ready",
       message: "等待处理",
-      backupPath: null,
+      output: null,
     });
     added += 1;
   }
@@ -204,16 +201,21 @@ async function processFiles(checkOnly) {
   if (state.processing || state.files.length === 0) return;
 
   state.processing = true;
-  state.lastMode = null;
-  hideNotice();
-  for (const file of state.files) {
-    file.status = "processing";
-    file.message = checkOnly ? "正在检测文档保护设置…" : "正在解除文档编辑限制…";
-    file.backupPath = null;
-  }
-  render();
+  renderControls();
 
   try {
+    const outputDirectory = checkOnly ? null : await invoke("select_output_directory");
+    if (!checkOnly && outputDirectory === null) return;
+
+    state.lastMode = null;
+    hideNotice();
+    for (const file of state.files) {
+      file.status = "processing";
+      file.message = checkOnly ? "正在检测文档保护设置…" : "正在生成解锁副本…";
+      file.output = null;
+    }
+    render();
+
     const results = await invoke("process_documents", {
       documents: state.files.map((file) => ({
         path: file.path,
@@ -221,7 +223,7 @@ async function processFiles(checkOnly) {
       })),
       checkOnly,
       alsoUntrack: elements.alsoUntrack.checked,
-      backup: elements.createBackup.checked,
+      outputDirectory,
     });
     state.files = results;
     state.lastMode = checkOnly ? "check" : "process";
@@ -232,26 +234,24 @@ async function processFiles(checkOnly) {
       if (failed > 0) {
         showNotice(`检测完成，但有 ${failed} 个文件失败。请查看文件列表中的具体原因。`, "error");
       } else if (protectedCount > 0) {
-        showNotice(`检测到 ${protectedCount} 个文件有限制编辑，可点击“解除限制”进行处理。`, "warning");
+        showNotice(`检测到 ${protectedCount} 个文件有限制编辑，可点击“生成解锁副本”进行处理。`, "warning");
       } else {
         showNotice("检测完成，所选文件均未发现限制编辑。", "success");
       }
     } else {
       const modified = results.filter((file) => file.status === "modified").length;
-      const unchanged = results.filter((file) => file.status === "unprotected").length;
+      const unchanged = results.filter((file) => file.status === "skipped").length;
       if (failed > 0) {
-        showNotice(`处理完成：${modified} 个已修改，${unchanged} 个无需修改，${failed} 个失败。`, "error");
-      } else if (modified > 0 && !elements.createBackup.checked) {
-        showNotice(`已修改 ${modified} 个文件。本次未创建备份，请妥善保存处理后的文档。`, "warning");
+        showNotice(`处理完成：${modified} 个已保存，${unchanged} 个无需修改，${failed} 个失败。`, "error");
       } else if (modified > 0) {
-        showNotice(`处理完成：${modified} 个文件已修改，${unchanged} 个无需修改。`, "success");
+        showNotice(`处理完成：${modified} 个文件已保存，${unchanged} 个无需修改。`, "success");
       } else {
-        showNotice("所选文件均未发现需要移除的保护设置，原文件未改动。", "success");
+        showNotice("所选文件均无需处理，未生成副本。", "success");
       }
     }
   } catch (error) {
     state.lastMode = null;
-    for (const file of state.files) {
+    for (const file of state.files.filter((item) => item.status === "processing")) {
       file.status = "ready";
       file.message = "等待重新处理";
     }
@@ -271,7 +271,6 @@ elements.clearFiles.addEventListener("click", () => {
   hideNotice();
   render();
 });
-elements.createBackup.addEventListener("change", updateSummary);
 
 elements.fileList.addEventListener("click", (event) => {
   const button = event.target.closest(".remove-file");
