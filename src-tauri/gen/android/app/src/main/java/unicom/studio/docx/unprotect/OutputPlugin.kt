@@ -17,6 +17,7 @@ import app.tauri.plugin.Plugin
 class CopyArgs {
     lateinit var tree: String
     lateinit var stem: String
+    lateinit var extension: String
 }
 
 @InvokeArg
@@ -65,6 +66,11 @@ class OutputPlugin(private val activity: Activity) : Plugin(activity) {
     fun createCopy(invoke: Invoke) {
         try {
             val args = invoke.parseArgs(CopyArgs::class.java)
+            val mimeType = when (args.extension) {
+                "doc" -> "application/msword"
+                "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                else -> error("不支持的副本格式")
+            }
             val tree = Uri.parse(args.tree)
             val resolver = activity.contentResolver
             val directoryId = DocumentsContract.getTreeDocumentId(tree)
@@ -81,15 +87,15 @@ class OutputPlugin(private val activity: Activity) : Plugin(activity) {
             } ?: error("无法读取输出文件夹")
 
             var number = 1
-            var name = "${args.stem}.docx"
+            var name = "${args.stem}.${args.extension}"
             while (name.lowercase() in existing) {
                 number++
-                name = "${args.stem} ($number).docx"
+                name = "${args.stem} ($number).${args.extension}"
             }
 
             val uri = DocumentsContract.createDocument(
                 resolver, directory,
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document", name
+                mimeType, name
             ) ?: error("无法创建解锁副本")
 
             // A provider can adjust the display name, for example when another app creates a file.

@@ -1,3 +1,5 @@
+mod legacy_doc;
+
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
@@ -226,12 +228,17 @@ fn output_stem(name: &str) -> String {
 }
 
 #[cfg_attr(target_os = "android", allow(dead_code))]
-fn write_desktop_copy(directory: &Path, stem: &str, data: &[u8]) -> Result<OutputFile, String> {
+fn write_desktop_copy(
+    directory: &Path,
+    stem: &str,
+    extension: &str,
+    data: &[u8],
+) -> Result<OutputFile, String> {
     for number in 1.. {
         let name = if number == 1 {
-            format!("{stem}.docx")
+            format!("{stem}.{extension}")
         } else {
-            format!("{stem} ({number}).docx")
+            format!("{stem} ({number}).{extension}")
         };
         let target = directory.join(&name);
         let mut file = match OpenOptions::new()
@@ -316,6 +323,7 @@ fn write_android_copy(
     app: &AppHandle,
     tree: &str,
     document: &SelectedDocument,
+    extension: &str,
     data: &[u8],
 ) -> Result<OutputFile, String> {
     let plugin = &app.state::<AndroidOutput>().inner().0;
@@ -339,6 +347,7 @@ fn write_android_copy(
             "createCopy",
             serde_json::json!({
                 "tree": tree,
+                "extension": extension,
                 "stem": output_stem(source_name.as_deref().unwrap_or(&document.name)),
             }),
         )
@@ -381,7 +390,7 @@ fn process_batch(
     documents: &[SelectedDocument],
     options: ProcessOptions,
     read: impl Fn(&str) -> Result<Vec<u8>, String>,
-    save: impl Fn(&SelectedDocument, &[u8]) -> Result<OutputFile, String>,
+    save: impl Fn(&SelectedDocument, &str, &[u8]) -> Result<OutputFile, String>,
     mut on_result: impl FnMut(usize, &FileResult),
 ) -> Vec<FileResult> {
     documents
@@ -389,11 +398,15 @@ fn process_batch(
         .enumerate()
         .map(|(index, document)| {
             let result = read(&document.path).and_then(|data| {
-                let transformed = transform_document(&data, options)?;
+                let (extension, transformed) = if data.starts_with(legacy_doc::SIGNATURE) {
+                    ("doc", legacy_doc::transform(data, options)?)
+                } else {
+                    ("docx", transform_document(&data, options)?)
+                };
                 let output = transformed
                     .data
                     .as_deref()
-                    .map(|data| save(document, data))
+                    .map(|data| save(document, extension, data))
                     .transpose()?;
                 Ok(ProcessOutcome {
                     removed: transformed.removed,
@@ -485,12 +498,17 @@ async fn process_documents(
             &documents,
             options,
             |path| read_document(&app, path),
-            |document, data| {
+            |document, extension, data| {
                 let directory = output_directory.as_deref().ok_or("请选择输出文件夹")?;
                 #[cfg(target_os = "android")]
-                return write_android_copy(&app, directory, document, data);
+                return write_android_copy(&app, directory, document, extension, data);
                 #[cfg(not(target_os = "android"))]
-                write_desktop_copy(Path::new(directory), &output_stem(&document.name), data)
+                write_desktop_copy(
+                    Path::new(directory),
+                    &output_stem(&document.name),
+                    extension,
+                    data,
+                )
             },
             |index, result| {
                 // Losing progress delivery must not interrupt file processing.
@@ -591,6 +609,9 @@ mod tests {
         let unchanged = docx(Some(r#"<w:documentProtection w:enforcement="0"/>"#));
         let tracking = docx(Some("<w:trackRevisions/>"));
         let no_settings = docx(None);
+        let mut dop = vec![0; 84];
+        dop[6] = 0x10;
+        let legacy = legacy_doc::tests::fixture(false, 0, dop);
         let paths = [
             "first",
             "bad",
@@ -599,12 +620,15 @@ mod tests {
             "write-failure",
             "second",
             "tracking",
+            "legacy",
         ];
         let documents: Vec<_> = paths
             .iter()
             .map(|path| SelectedDocument {
                 path: (*path).into(),
-                name: if *path == "tracking" {
+                name: if *path == "legacy" {
+                    "报告.DOC"
+                } else if *path == "tracking" {
                     "修订.docx"
                 } else {
                     "报告.docx"
@@ -620,6 +644,7 @@ mod tests {
             &protected,
             &protected,
             &tracking,
+            &legacy,
         ]) {
             fs::write(directory.join(path), data).unwrap();
         }
@@ -634,13 +659,14 @@ mod tests {
                 also_untrack: true,
             },
             read,
-            |_, _| panic!("detection must never save"),
+            |_, _, _| panic!("detection must never save"),
             |_, _| {},
         );
         assert_eq!(detected[0].status, "protected");
         assert_eq!(detected[1].status, "failed");
         assert_eq!(detected[2].status, "unprotected");
         assert_eq!(detected[3].status, "unprotected");
+        assert_eq!(detected[7].status, "protected");
 
         let delivered = std::cell::RefCell::new(Vec::new());
         let results = process_batch(
@@ -657,11 +683,11 @@ mod tests {
                 assert_eq!(delivered.borrow().len(), index);
                 read(path)
             },
-            |document, data| {
+            |document, extension, data| {
                 if document.path == "write-failure" {
                     return Err("injected write failure".into());
                 }
-                write_desktop_copy(&directory, &output_stem(&document.name), data)
+                write_desktop_copy(&directory, &output_stem(&document.name), extension, data)
             },
             |index, result| {
                 assert_eq!(result.path, paths[index]);
@@ -674,7 +700,8 @@ mod tests {
                 .map(|result| result.status.as_str())
                 .collect::<Vec<_>>(),
             [
-                "modified", "failed", "skipped", "skipped", "failed", "modified", "modified"
+                "modified", "failed", "skipped", "skipped", "failed", "modified", "modified",
+                "modified"
             ]
         );
         let delivered = delivered.into_inner();
@@ -696,7 +723,14 @@ mod tests {
         assert_eq!(fs::read(directory.join("first")).unwrap(), protected);
         assert_eq!(fs::read(directory.join("second")).unwrap(), protected);
         assert_eq!(fs::read(directory.join("tracking")).unwrap(), tracking);
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), paths.len() + 4);
+        assert_eq!(fs::read(directory.join("legacy")).unwrap(), legacy);
+        let legacy_output = results[7].output.as_ref().unwrap();
+        assert_eq!(legacy_output.name, "报告-已解锁.doc");
+        assert_eq!(
+            fs::read(&legacy_output.path).unwrap(),
+            legacy_doc::tests::fixture(false, 0, vec![0; 84])
+        );
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), paths.len() + 5);
 
         for index in [0, 5, 6] {
             let output = results[index].output.as_ref().unwrap();

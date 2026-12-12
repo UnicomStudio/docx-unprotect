@@ -73,16 +73,16 @@ function fileName(path) {
   if (path.startsWith("content://")) {
     try {
       const decoded = decodeURIComponent(path);
-      return decoded.split(/[:\\/]/).pop() || "已选择的 DOCX 文件";
+      return decoded.split(/[:\\/]/).pop() || "已选择的 Word 文档";
     } catch {
-      return "已选择的 DOCX 文件";
+      return "已选择的 Word 文档";
     }
   }
   return path.split(/[\\/]/).pop() || path;
 }
 
-function isDocxPath(path) {
-  return path.startsWith("content://") || /\.docx$/i.test(path);
+function isWordPath(path) {
+  return path.startsWith("content://") || /\.docx?$/i.test(path);
 }
 
 function normalizedPath(path) {
@@ -112,7 +112,7 @@ function addFiles(paths) {
   let added = 0;
 
   for (const path of paths) {
-    if (!isDocxPath(path)) {
+    if (!isWordPath(path)) {
       rejected += 1;
       continue;
     }
@@ -138,7 +138,7 @@ function addFiles(paths) {
   }
   if (rejected > 0 || duplicates > 0) {
     const details = [];
-    if (rejected > 0) details.push(`${rejected} 个非 DOCX 文件已跳过`);
+    if (rejected > 0) details.push(`${rejected} 个非 DOC 或 DOCX 文件已跳过`);
     if (duplicates > 0) details.push(`${duplicates} 个重复文件已跳过`);
     showNotice(details.join("，"), "warning");
   }
@@ -151,7 +151,7 @@ async function selectFiles() {
       title: "选择需要处理的 Word 文档",
       multiple: true,
       directory: false,
-      filters: [{ name: "Word 文档", extensions: ["docx"] }],
+      filters: [{ name: "Word 文档", extensions: ["doc", "docx"] }],
     });
     if (selected && !state.processing) addFiles(selected);
   } catch (error) {
@@ -348,7 +348,7 @@ onUnmounted(() => {
               >
                 <template #description>
                   <Typography.Text type="secondary">
-                    {{ mobile ? "选择 DOCX 文件，可一次添加多个" : "拖放 DOCX 文件到这里，或使用文件选择器" }}
+                    {{ mobile ? "选择 DOC 或 DOCX 文件，可一次添加多个" : "拖放 DOC 或 DOCX 文件到这里，或使用文件选择器" }}
                   </Typography.Text>
                 </template>
                 <Button type="primary" @click="selectFiles">
