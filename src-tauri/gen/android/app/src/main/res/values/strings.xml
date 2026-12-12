@@ -1,4 +1,4 @@
 <resources>
-    <string name="app_name">"docx-unprotect"</string>
-    <string name="main_activity_title">"docx-unprotect"</string>
+    <string name="app_name">DOCX 解锁工具</string>
+    <string name="main_activity_title">DOCX 解锁工具</string>
 </resources>

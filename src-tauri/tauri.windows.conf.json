@@ -1,0 +1,10 @@
+{
+  "mainBinaryName": "DOCX 解锁工具",
+  "bundle": {
+    "windows": {
+      "wix": {
+        "language": "zh-CN"
+      }
+    }
+  }
+}

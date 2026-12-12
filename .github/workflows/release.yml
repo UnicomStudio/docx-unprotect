@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags:
       - 'v*'
 
@@ -14,6 +15,7 @@ concurrency:
 
 env:
   TAURI_CLI_VERSION: '2.13.0'
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   version:
@@ -21,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Verify release tag
+        if: github.ref_type == 'tag'
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
@@ -44,20 +47,30 @@ jobs:
       RELEASE_TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Install Rust and Tauri CLI
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: src-tauri -> ../target
+          key: tauri-cli-${{ env.TAURI_CLI_VERSION }}
+          cache-on-failure: 'true'
+      - name: Install Tauri CLI when needed
         run: |
-          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable install tauri-cli --version "=$env:TAURI_CLI_VERSION" --locked
+          if (!(Get-Command cargo-tauri -ErrorAction SilentlyContinue) -or
+              (cargo +stable tauri --version) -ne "tauri-cli $env:TAURI_CLI_VERSION") {
+            cargo +stable install tauri-cli --version "=$env:TAURI_CLI_VERSION" --locked
+          }
       - name: Test and build Windows x64
         run: |
           cargo +stable test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis -- --locked
       - name: Package portable ZIP and NSIS installer
+        if: github.ref_type == 'tag'
         run: |
           $release = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release'
-          $exe = Join-Path $release 'docx-unprotect.exe'
+          $windowsConfig = Get-Content -Raw -Encoding utf8 src-tauri/tauri.windows.conf.json | ConvertFrom-Json
+          $exe = Join-Path $release "$($windowsConfig.mainBinaryName).exe"
           $installers = @(Get-ChildItem -LiteralPath (Join-Path $release 'bundle/nsis') -File -Filter '*.exe')
           if (!(Test-Path -LiteralPath $exe -PathType Leaf) -or $installers.Count -ne 1) {
             throw 'Expected one standalone executable and one NSIS installer.'
@@ -67,6 +80,7 @@ jobs:
           Compress-Archive -LiteralPath $exe -DestinationPath "$prefix-portable.zip"
           Copy-Item -LiteralPath $installers[0].FullName -Destination "$prefix-setup.exe"
       - uses: actions/upload-artifact@v7.0.2
+        if: github.ref_type == 'tag'
         with:
           name: windows-release
           path: release-assets/
@@ -86,10 +100,16 @@ jobs:
         with:
           distribution: temurin
           java-version: '27'
+          cache: gradle
+          cache-dependency-path: |
+            src-tauri/gen/android/**/*.gradle*
+            src-tauri/gen/android/gradle.properties
+            src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties
       - uses: android-actions/setup-android@v4.0.4
         with:
           log-accepted-android-sdk-licenses: 'false'
       - name: Prepare Android signing keystore
+        if: github.ref_type == 'tag'
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           DOCX_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -113,17 +133,29 @@ jobs:
           printf 'NDK_HOME=%s/ndk/%s\n' "$ANDROID_HOME" "$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
           rustup toolchain install stable --profile minimal \
             --target aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
-          cargo +stable install tauri-cli --version "=$TAURI_CLI_VERSION" --locked
           chmod +x src-tauri/gen/android/gradlew
-      - name: Build signed split APKs
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: src-tauri -> target
+          key: tauri-cli-${{ env.TAURI_CLI_VERSION }}-ndk-${{ env.ANDROID_NDK_VERSION }}
+          cache-on-failure: 'true'
+      - name: Install Tauri CLI when needed
+        run: |
+          if [[ "$(cargo +stable tauri --version 2>/dev/null || true)" != "tauri-cli $TAURI_CLI_VERSION" ]]; then
+            cargo +stable install tauri-cli --version "=$TAURI_CLI_VERSION" --locked
+          fi
+      - name: Build split APKs
         env:
-          RUSTUP_TOOLCHAIN: stable
-          DOCX_ANDROID_KEYSTORE: ${{ runner.temp }}/docx-release.jks
-          DOCX_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          DOCX_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          DOCX_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: cargo tauri android build --ci --apk --split-per-abi --target aarch64 armv7 i686 x86_64
+          DOCX_ANDROID_KEYSTORE_PASSWORD: ${{ github.ref_type == 'tag' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          DOCX_ANDROID_KEY_ALIAS: ${{ github.ref_type == 'tag' && secrets.ANDROID_KEY_ALIAS || '' }}
+          DOCX_ANDROID_KEY_PASSWORD: ${{ github.ref_type == 'tag' && secrets.ANDROID_KEY_PASSWORD || '' }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            export DOCX_ANDROID_KEYSTORE="$RUNNER_TEMP/docx-release.jks"
+          fi
+          cargo tauri android build --ci --apk --split-per-abi --target aarch64 armv7 i686 x86_64
       - name: Verify and name the APKs
+        if: github.ref_type == 'tag'
         run: |
           set -euo pipefail
           mkdir release-assets
@@ -144,13 +176,79 @@ jobs:
         if: always()
         run: rm -f -- "$RUNNER_TEMP/docx-release.jks"
       - uses: actions/upload-artifact@v7.0.2
+        if: github.ref_type == 'tag'
         with:
           name: android-release
           path: release-assets/
           if-no-files-found: error
 
+  linux:
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      RELEASE_TAG: ${{ github.ref_name }}
+      TAURI_TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install Linux build libraries
+        id: linux-image
+        run: |
+          . /etc/os-release
+          printf 'version=%s-%s\n' "$ID" "$VERSION_ID" >> "$GITHUB_OUTPUT"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl wget file libwebkit2gtk-4.1-dev libxdo-dev \
+            libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target "$TAURI_TARGET"
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: src-tauri -> ../target
+          key: tauri-cli-${{ env.TAURI_CLI_VERSION }}-${{ steps.linux-image.outputs.version }}
+          cache-on-failure: 'true'
+      - name: Install Tauri CLI when needed
+        run: |
+          if [[ "$(cargo +stable tauri --version 2>/dev/null || true)" != "tauri-cli $TAURI_CLI_VERSION" ]]; then
+            cargo +stable install tauri-cli --version "=$TAURI_CLI_VERSION" --locked
+          fi
+      - name: Build Linux
+        run: |
+          bundle_args=(--no-bundle)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            bundle_args=(--bundles deb,rpm,appimage)
+          fi
+          cargo tauri build --ci --target "$TAURI_TARGET" "${bundle_args[@]}" -- --locked
+      - name: Collect Linux release packages
+        if: github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir release-assets
+          bundle_dir="$CARGO_TARGET_DIR/$TAURI_TARGET/release/bundle"
+          for bundle in deb rpm appimage; do
+            extension="$bundle"
+            if [[ "$bundle" == appimage ]]; then
+              extension=AppImage
+            fi
+            packages=("$bundle_dir/$bundle/"*."$extension")
+            if [[ ${#packages[@]} -ne 1 || ! -s "${packages[0]:-}" ]]; then
+              echo "::error::Expected one nonempty $extension package for Linux x64."
+              exit 1
+            fi
+            cp -- "${packages[0]}" "release-assets/docx-unprotect-$RELEASE_TAG-linux-x64.$extension"
+          done
+      - uses: actions/upload-artifact@v7.0.2
+        if: github.ref_type == 'tag'
+        with:
+          name: linux-release
+          path: release-assets/
+          if-no-files-found: error
+
   publish:
-    needs: [windows, android]
+    if: github.ref_type == 'tag'
+    needs: [windows, android, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -158,6 +256,58 @@ jobs:
       GH_REPO: ${{ github.repository }}
       RELEASE_TAG: ${{ github.ref_name }}
     steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Summarize commits for the release
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], encoding="utf-8").strip()
+
+          def version(name):
+              match = re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", name)
+              return tuple(int(part) for part in match.groups()) if match else None
+
+          current = version(tag)
+          if current is None:
+              raise SystemExit(f"Invalid release tag: {tag!r}")
+          tag_ref = f"refs/tags/{tag}"
+          candidates = git("tag", "--merged", tag_ref).splitlines()
+          previous = max(
+              (item for item in candidates if version(item) and version(item) < current),
+              key=version,
+              default=None,
+          )
+          revisions = f"refs/tags/{previous}..{tag_ref}" if previous else tag_ref
+          commits = git("log", "--reverse", "--no-merges", "--format=- %s (%h)", revisions, "--")
+
+          lines = ["## 本版变更", ""]
+          if commits:
+              lines.extend([f"共 {len(commits.splitlines())} 条提交。", "", commits])
+          else:
+              lines.append("本版没有新增的非合并提交。")
+          if previous:
+              compare = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GH_REPO']}/compare/{previous}...{tag}"
+              lines.extend(["", f"[查看 {previous} 到 {tag} 的完整差异]({compare})"])
+          lines.extend([
+              "", "## 下载说明", "",
+              "- Windows 免安装版需要 Microsoft Edge WebView2 Runtime。",
+              "- Android 请选择与设备架构匹配的 APK。",
+              "- Linux x64 发行包基于 GitHub 的 ubuntu-latest 镜像构建。",
+          ])
+          (Path(os.environ["RUNNER_TEMP"]) / "release-notes.md").write_text(
+              "\n".join(lines) + "\n", encoding="utf-8"
+          )
+          PY
       - uses: actions/download-artifact@v8.0.2
         with:
           pattern: '*-release'
@@ -170,7 +320,13 @@ jobs:
         run: |
           set -euo pipefail
           prefix="docx-unprotect-$RELEASE_TAG"
-          assets=("$prefix-windows-x64-portable.zip" "$prefix-windows-x64-setup.exe")
+          assets=(
+            "$prefix-windows-x64-portable.zip"
+            "$prefix-windows-x64-setup.exe"
+            "$prefix-linux-x64.deb"
+            "$prefix-linux-x64.rpm"
+            "$prefix-linux-x64.AppImage"
+          )
           for abi in arm64-v8a armeabi-v7a x86 x86_64; do
             assets+=("$prefix-android-$abi.apk")
           done
@@ -183,8 +339,7 @@ jobs:
             fi
           else
             gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" \
-              --notes 'Windows Portable ZIP requires Microsoft Edge WebView2 Runtime. Android users should install the signed APK matching their device ABI.' \
-              --generate-notes
+              --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
           gh release upload "$RELEASE_TAG" "${assets[@]}" SHA256SUMS.txt --clobber
-          gh release edit "$RELEASE_TAG" --draft=false
+          gh release edit "$RELEASE_TAG" --draft=false --notes-file "$RUNNER_TEMP/release-notes.md"

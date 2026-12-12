@@ -1,0 +1,16 @@
+{
+  "productName": "docx-unprotect",
+  "bundle": {
+    "linux": {
+      "deb": {
+        "desktopTemplate": "./launcher.desktop"
+      },
+      "rpm": {
+        "desktopTemplate": "./launcher.desktop"
+      },
+      "pacman": {
+        "desktopTemplate": "./launcher.desktop"
+      }
+    }
+  }
+}
