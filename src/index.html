@@ -1,125 +1,109 @@
 <!doctype html>
 <html lang="zh-CN">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light" />
-    <link rel="stylesheet" href="styles.css" />
-    <title>DOCX 解锁工具</title>
-    <script type="module" src="/main.js" defer></script>
-  </head>
-
-  <body>
-    <div class="app-shell">
-      <header class="app-header">
-        <div class="brand">
-          <div class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none">
-              <path d="M7 3.5h7l4 4V20a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z" />
-              <path d="M14 3.5v4h4M9 12h6M9 15.5h4" />
-            </svg>
-          </div>
-          <div>
-            <strong>DOCX 解锁工具</strong>
-            <span>Document Protection Remover</span>
-          </div>
-        </div>
-        <div class="local-badge"><span></span>完全本地运行</div>
-      </header>
-
-      <main class="main-content">
-        <section class="intro" aria-labelledby="page-title">
-          <p class="eyebrow">WORD DOCUMENT UTILITY</p>
-          <h1 id="page-title">解除限制，继续编辑。</h1>
-          <p class="intro-copy">移除 Word 文档的“限制编辑”保护，正文和格式保持不变。</p>
-        </section>
-
-        <button class="drop-zone" id="select-files" type="button" aria-describedby="drop-hint">
-          <span class="upload-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none">
-              <path d="M12 15V3m0 0L7.5 7.5M12 3l4.5 4.5" />
-              <path d="M5 13v5.5A2.5 2.5 0 0 0 7.5 21h9a2.5 2.5 0 0 0 2.5-2.5V13" />
-            </svg>
-          </span>
-          <span class="drop-title">拖放 DOCX 文件到这里</span>
-          <span class="drop-copy">或点击浏览文件，支持批量选择</span>
-          <span class="drop-hint" id="drop-hint">仅解除编辑限制，不支持破解文档打开密码</span>
-        </button>
-
-        <section class="file-panel" id="file-panel" aria-labelledby="file-heading" hidden>
-          <div class="section-heading">
-            <div class="file-heading-wrap">
-              <h2 id="file-heading">文件列表</h2>
-              <span class="count-badge" id="file-count">0</span>
-            </div>
-            <button class="text-button" id="clear-files" type="button">清空列表</button>
-          </div>
-          <ul class="file-list" id="file-list"></ul>
-        </section>
-
-        <section class="options" aria-label="处理选项">
-          <label class="option-card">
-            <span class="option-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none">
-                <path d="M4 19.5V5a1 1 0 0 1 1-1h9l5 5v10.5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1Z" />
-                <path d="M14 4v5h5M8 13h7M8 16.5h4" />
-              </svg>
-            </span>
-            <span class="option-copy">
-              <strong>同时关闭修订跟踪</strong>
-              <small>移除 trackRevisions 开关</small>
-            </span>
-            <input id="also-untrack" type="checkbox" />
-            <span class="switch" aria-hidden="true"></span>
-          </label>
-
-        </section>
-
-        <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
-      </main>
-
-      <footer class="action-bar">
-        <div class="action-summary">
-          <strong id="selection-summary">尚未选择文件</strong>
-          <span id="action-hint">解锁副本会保存到本批选择的文件夹</span>
-        </div>
-        <div class="action-buttons">
-          <button class="button secondary" id="check-button" type="button" disabled>
-            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <circle cx="10.5" cy="10.5" r="6.5" />
-              <path d="m15.5 15.5 4 4" />
-            </svg>
-            仅检测
-          </button>
-          <button class="button primary" id="process-button" type="button" disabled>
-            <span class="button-spinner" aria-hidden="true"></span>
-            <svg class="unlock-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <rect x="5" y="10" width="14" height="11" rx="2" />
-              <path d="M8.5 10V7a4.5 4.5 0 0 1 8.4-2.2M12 14v3" />
-            </svg>
-            <span id="process-label">生成解锁副本</span>
-          </button>
-        </div>
-      </footer>
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <script src="./theme.js"></script>
+  <link rel="icon" href="./assets/app-icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="styles.css" />
+  <title>DOCX 解锁工具</title>
+  <script type="module" src="./main.js"></script>
+</head>
+<body>
+  <header class="titlebar">
+    <div class="titlebar-drag" data-tauri-drag-region>
+      <img class="brand-icon" src="./assets/app-icon.svg" alt="" width="30" height="30" />
+      <span>DOCX 解锁工具</span>
     </div>
+    <label class="theme-picker">
+      <span>外观</span>
+      <select id="theme">
+        <option value="system">跟随系统</option>
+        <option value="light">浅色</option>
+        <option value="dark">深色</option>
+      </select>
+    </label>
+    <div class="window-controls" id="window-controls" hidden>
+      <button type="button" id="window-minimize" aria-label="最小化" title="最小化"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12"/></svg></button>
+      <button type="button" id="window-maximize" aria-label="最大化或还原" title="最大化或还原"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h12v12H6z"/></svg></button>
+      <button type="button" id="window-close" aria-label="关闭" title="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+    </div>
+  </header>
 
-    <template id="file-item-template">
-      <li class="file-item">
-        <div class="file-type" aria-hidden="true">W</div>
-        <div class="file-details">
-          <div class="file-title-row">
-            <strong class="file-name"></strong>
-            <span class="status-badge"></span>
+  <main class="workspace">
+    <section class="queue" aria-labelledby="file-heading">
+      <div class="queue-header">
+        <div class="section-title">
+          <h1 id="file-heading">文件队列</h1>
+          <span class="count" id="file-count">0</span>
+        </div>
+        <div class="queue-actions">
+          <button class="text-button" id="clear-files" type="button" disabled>清空列表</button>
+          <button class="button add-button" id="select-files" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> 添加文件</button>
+        </div>
+      </div>
+
+      <div class="queue-body" id="drop-zone">
+        <div class="empty-state" id="empty-state">
+          <div class="document-art" aria-hidden="true">
+            <span class="paper paper-back"></span>
+            <span class="paper paper-front"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6z M14 3v5h4 M9 12h6m-6 4h6"/></svg></span>
+            <span class="art-plus"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></span>
           </div>
+          <h2 id="empty-title">拖放 DOCX 文件到这里</h2>
+          <p>也可以选择多个文件，一次处理。</p>
+          <button class="button add-button" id="select-empty" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg> 浏览文件</button>
+        </div>
+        <div id="file-panel" class="file-panel" hidden>
+          <div class="table-heading" aria-hidden="true"><span>文档</span><span>状态</span><span></span></div>
+          <ul class="file-list" id="file-list" aria-label="文件队列"></ul>
+        </div>
+      </div>
+
+      <footer class="queue-footer">
+        <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s7-3 7-9V6l-7-3-7 3v6c0 6 7 9 7 9z m-3-9 2 2 4-4"/></svg> 本地处理</span>
+        <span>支持 .docx</span>
+      </footer>
+    </section>
+
+    <aside class="settings" aria-labelledby="settings-heading">
+      <h2 id="settings-heading">处理选项</h2>
+      <label class="option">
+        <span><strong>关闭修订跟踪</strong><small>对生成的副本生效。</small></span>
+        <input id="also-untrack" type="checkbox" role="switch" />
+        <span class="switch" aria-hidden="true"></span>
+      </label>
+      <div class="save-note">
+        <div class="note-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></div>
+        <div><strong>保存为新副本</strong><p id="action-hint">每批选择一个输出文件夹，原件保留。</p></div>
+      </div>
+      <div class="settings-actions">
+        <p id="selection-summary" aria-live="polite">尚未选择文件</p>
+        <button class="button primary" id="process-button" type="button" disabled>
+          <span class="button-spinner" aria-hidden="true"></span>
+          <span class="unlock-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 10V7a4 4 0 0 1 7.5-2M5 10h14v11H5z M12 14v3"/></svg></span>
+          <span id="process-label">生成解锁副本</span>
+        </button>
+        <button class="button secondary" id="check-button" type="button" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 10a6 6 0 1 1-12 0 6 6 0 0 1 12 0zm-2 4 5 5"/></svg> 仅检测</button>
+        <div class="notice" id="notice" role="status" hidden></div>
+      </div>
+    </aside>
+  </main>
+
+  <template id="file-item-template">
+    <li class="file-item">
+      <div class="file-document">
+        <div class="file-type" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6z M14 3v5h4 M9 12h6m-6 4h6"/></svg></div>
+        <div class="file-details">
+          <strong class="file-name"></strong>
           <p class="file-path"></p>
           <p class="file-message"></p>
         </div>
-        <button class="remove-file" type="button" aria-label="移除文件">
-          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="m7 7 10 10M17 7 7 17" />
-          </svg>
-        </button>
-      </li>
-    </template>
-  </body>
+      </div>
+      <span class="status-badge"></span>
+      <button class="remove-file" type="button" aria-label="移除文件"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"/></svg></button>
+    </li>
+  </template>
+</body>
 </html>

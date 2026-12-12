@@ -4,6 +4,9 @@ const { listen } = window.__TAURI__.event;
 
 const elements = {
   selectFiles: document.querySelector("#select-files"),
+  selectEmpty: document.querySelector("#select-empty"),
+  emptyState: document.querySelector("#empty-state"),
+  dropZone: document.querySelector("#drop-zone"),
   filePanel: document.querySelector("#file-panel"),
   fileList: document.querySelector("#file-list"),
   fileCount: document.querySelector("#file-count"),
@@ -14,7 +17,6 @@ const elements = {
   processButton: document.querySelector("#process-button"),
   processLabel: document.querySelector("#process-label"),
   selectionSummary: document.querySelector("#selection-summary"),
-  actionHint: document.querySelector("#action-hint"),
   notice: document.querySelector("#notice"),
 };
 
@@ -69,6 +71,7 @@ function hideNotice() {
 function renderFiles() {
   elements.fileList.replaceChildren();
   elements.filePanel.hidden = state.files.length === 0;
+  elements.emptyState.hidden = state.files.length > 0;
   elements.fileCount.textContent = String(state.files.length);
 
   for (const file of state.files) {
@@ -89,10 +92,13 @@ function renderFiles() {
     badge.dataset.status = file.status;
 
     const message = item.querySelector(".file-message");
-    message.textContent = file.output
-      ? `${file.message} · ${file.output.name}`
-      : file.message;
-    message.title = file.output ? `${file.message}\n${file.output.path}` : file.message;
+    const outputLocation = file.output?.path.startsWith("content://")
+      ? file.output.name
+      : file.output?.path;
+    message.textContent = outputLocation
+      ? `副本：${outputLocation}`
+      : ["ready", "skipped"].includes(file.status) ? "" : file.message;
+    message.title = message.textContent;
 
     const removeButton = item.querySelector(".remove-file");
     removeButton.disabled = state.processing;
@@ -102,32 +108,25 @@ function renderFiles() {
 }
 
 function updateSummary() {
+  elements.selectionSummary.hidden = Boolean(state.lastMode) && !state.processing;
   if (state.processing) {
     elements.selectionSummary.textContent = `正在处理 ${state.files.length} 个文件`;
-    elements.actionHint.textContent = "请稍候，处理期间请勿关闭窗口";
     return;
   }
 
   if (state.files.length === 0) {
     elements.selectionSummary.textContent = "尚未选择文件";
-  } else if (state.lastMode === "check") {
-    const protectedCount = state.files.filter((file) => file.status === "protected").length;
-    const failedCount = state.files.filter((file) => file.status === "failed").length;
-    elements.selectionSummary.textContent = `检测完成：${protectedCount} 个受限，${failedCount} 个失败`;
-  } else if (state.lastMode === "process") {
-    const modifiedCount = state.files.filter((file) => file.status === "modified").length;
-    const failedCount = state.files.filter((file) => file.status === "failed").length;
-    elements.selectionSummary.textContent = `处理完成：${modifiedCount} 个已保存，${failedCount} 个失败`;
   } else {
     elements.selectionSummary.textContent = `已选择 ${state.files.length} 个 DOCX 文件`;
   }
 
-  elements.actionHint.textContent = "解锁副本会保存到本批选择的文件夹";
 }
 
 function renderControls() {
   const noFiles = state.files.length === 0;
   elements.selectFiles.disabled = state.processing;
+  elements.selectEmpty.disabled = state.processing;
+  elements.clearFiles.hidden = noFiles;
   elements.clearFiles.disabled = state.processing;
   elements.checkButton.disabled = noFiles || state.processing;
   elements.processButton.disabled = noFiles || state.processing;
@@ -242,7 +241,7 @@ async function processFiles(checkOnly) {
       const modified = results.filter((file) => file.status === "modified").length;
       const unchanged = results.filter((file) => file.status === "skipped").length;
       if (failed > 0) {
-        showNotice(`处理完成：${modified} 个已保存，${unchanged} 个无需修改，${failed} 个失败。`, "error");
+        showNotice(`处理完成：${modified} 个已保存，${unchanged} 个无需处理，${failed} 个失败。`, modified + unchanged > 0 ? "warning" : "error");
       } else if (modified > 0) {
         showNotice(`处理完成：${modified} 个文件已保存，${unchanged} 个无需修改。`, "success");
       } else {
@@ -263,6 +262,7 @@ async function processFiles(checkOnly) {
 }
 
 elements.selectFiles.addEventListener("click", selectFiles);
+elements.selectEmpty.addEventListener("click", selectFiles);
 elements.checkButton.addEventListener("click", () => processFiles(true));
 elements.processButton.addEventListener("click", () => processFiles(false));
 elements.clearFiles.addEventListener("click", () => {
@@ -285,19 +285,37 @@ elements.fileList.addEventListener("click", (event) => {
 
 // Tauri 原生拖放事件可提供本地绝对路径，浏览器自身则不提供。
 listen("tauri://drag-enter", () => {
-  if (!state.processing) elements.selectFiles.classList.add("dragging");
+  if (!state.processing) elements.dropZone.classList.add("dragging");
 });
 listen("tauri://drag-over", () => {
-  if (!state.processing) elements.selectFiles.classList.add("dragging");
+  if (!state.processing) elements.dropZone.classList.add("dragging");
 });
 listen("tauri://drag-leave", () => {
-  elements.selectFiles.classList.remove("dragging");
+  elements.dropZone.classList.remove("dragging");
 });
 listen("tauri://drag-drop", (event) => {
-  elements.selectFiles.classList.remove("dragging");
+  elements.dropZone.classList.remove("dragging");
   if (!state.processing) addFiles(event.payload.paths || []);
 });
 window.addEventListener("dragover", (event) => event.preventDefault());
 window.addEventListener("drop", (event) => event.preventDefault());
+
+const mobile = /Android|iPhone|iPad/i.test(navigator.userAgent);
+if (mobile) {
+  document.querySelector("#empty-title").textContent = "选择要处理的 DOCX 文件";
+} else if (window.__TAURI__.window) {
+  const appWindow = window.__TAURI__.window.getCurrentWindow();
+  document.querySelector("#window-controls").hidden = false;
+  const actions = {
+    "window-minimize": () => appWindow.minimize(),
+    "window-maximize": () => appWindow.toggleMaximize(),
+    "window-close": () => appWindow.close(),
+  };
+  for (const [id, action] of Object.entries(actions)) {
+    document.getElementById(id).addEventListener("click", () => {
+      action().catch((error) => showNotice(`窗口操作失败：${String(error)}`, "error"));
+    });
+  }
+}
 
 render();

@@ -14,16 +14,26 @@ val tauriProperties = Properties().apply {
     }
 }
 
+val releaseKeystore = providers.environmentVariable("DOCX_ANDROID_KEYSTORE")
+
 android {
     compileSdk = 37
-    namespace = "com.unicom.docx_unprotect"
+    namespace = "unicom.studio.docx.unprotect"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
-        applicationId = "com.unicom.docx_unprotect"
+        applicationId = "unicom.studio.docx.unprotect"
         minSdk = 24
         targetSdk = 37
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+    }
+    if (releaseKeystore.isPresent) {
+        signingConfigs.create("release") {
+            storeFile = file(releaseKeystore.get())
+            storePassword = providers.environmentVariable("DOCX_ANDROID_KEYSTORE_PASSWORD").get()
+            keyAlias = providers.environmentVariable("DOCX_ANDROID_KEY_ALIAS").get()
+            keyPassword = providers.environmentVariable("DOCX_ANDROID_KEY_PASSWORD").get()
+        }
     }
     buildTypes {
         getByName("debug") {
@@ -39,6 +49,7 @@ android {
             }
         }
         getByName("release") {
+            signingConfig = signingConfigs.findByName("release")
             optimization {
                enable = true
             }

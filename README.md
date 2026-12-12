@@ -83,7 +83,7 @@ rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-andro
 
 ### 3. 初始化 Android 工程(仅首次)
 
-本仓库已生成 `src-tauri/gen/android/`(应用 ID `com.unicom.docx_unprotect`,minSdk 24),无需再执行。若删除重建:
+本仓库已生成 `src-tauri/gen/android/`(应用 ID `unicom.studio.docx.unprotect`,minSdk 24),无需再执行。若删除重建:
 
 ```sh
 cargo tauri android init
@@ -100,7 +100,47 @@ cargo tauri android build
 - 需要调试包时加 `--debug`(输出路径中 `release` 换为 `debug`)
 - 上架 Google Play 需构建 AAB:`cargo tauri android build --aab`
 
-**签名说明**:当前工程未配置发布签名,release 产物为未签名 APK,无法直接安装。正式分发前请生成 keystore,并在 `src-tauri/gen/android/app/build.gradle.kts` 中配置 `signingConfig`(或通过 `cargo tauri android init --apk` 的签名向导重新初始化)。调试包自带调试签名,可直接安装。
+**签名说明**：未配置签名环境变量的本地 Release APK 为未签名包。调试包带调试签名。GitHub Release 通过仓库 Secrets 配置正式签名，见下节。
+
+## 自动发布 GitHub Release
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) 由 `vMAJOR.MINOR.PATCH` 标签触发。标签须与 `src-tauri/tauri.conf.json` 的 `version` 一致。Windows 和 Android 均构建成功后，工作流会创建 Release 草稿、上传并发布以下文件：
+
+- Windows x64 Portable ZIP。解压后运行 `docx-unprotect.exe`，目标电脑需要 Microsoft Edge WebView2 Runtime。
+- Windows x64 NSIS 安装包（`-setup.exe`）。
+- 四份正式签名的 Android APK（`arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64`）。大多数较新的 Android 手机选择 `arm64-v8a`。
+- `SHA256SUMS.txt`，包含以上六份产物的 SHA-256。
+
+### 配置 Android 正式签名
+
+在仓库的 **Settings → Secrets and variables → Actions** 添加以下 Repository secrets。已有正式签名 keystore 时沿用该文件；首次从新应用 ID 发布时，妥善保存原始 keystore，后续版本继续使用同一把密钥。
+
+| Secret | 内容 |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | JKS 或 PKCS12 keystore 文件的 Base64 内容 |
+| `ANDROID_KEYSTORE_PASSWORD` | keystore 密码 |
+| `ANDROID_KEY_ALIAS` | 签名密钥的别名 |
+| `ANDROID_KEY_PASSWORD` | 签名密钥密码 |
+
+已安装并登录 GitHub CLI 时，可以直接从文件设置 Base64 secret。此命令不会把 Base64 内容输出到终端：
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path '.\android-release.jks').Path)) |
+  gh secret set ANDROID_KEYSTORE_BASE64
+```
+
+其余三个值在仓库设置中填写，也可分别运行 `gh secret set SECRET_NAME` 后按提示输入。工作流会验证 APK 签名、应用 ID、版本和 ABI。缺少任何签名 secret 时，发布会停止。
+
+### 推送版本标签
+
+先提交并推送包含 workflow、目标版本和全部源代码的提交，再为该提交打标签。以版本 `0.1.0` 为例：
+
+```sh
+git tag -a v0.1.0 -m "Release v0.1.0"
+git push origin v0.1.0
+```
+
+Android 应用 ID 为 `unicom.studio.docx.unprotect`。Android 将旧应用 ID 的安装视为独立应用。
 
 ## 开发调试
 

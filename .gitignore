@@ -302,3 +302,8 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Android signing keystores
+*.jks
+*.keystore
+*.p12

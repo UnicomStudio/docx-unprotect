@@ -500,7 +500,7 @@ pub fn run() {
         tauri::plugin::Builder::<_, ()>::new("android-output")
             .setup(|app, api| {
                 app.manage(AndroidOutput(api.register_android_plugin(
-                    "com.unicom.docx_unprotect",
+                    "unicom.studio.docx.unprotect",
                     "OutputPlugin",
                 )?));
                 Ok(())

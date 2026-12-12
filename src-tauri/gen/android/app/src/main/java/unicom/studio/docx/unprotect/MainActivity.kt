@@ -1,4 +1,4 @@
-package com.unicom.docx_unprotect
+package unicom.studio.docx.unprotect
 
 import android.os.Bundle
 import androidx.activity.enableEdgeToEdge

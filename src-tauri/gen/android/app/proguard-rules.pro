@@ -20,6 +20,6 @@
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
 # The Tauri runtime loads the app-local plugin by class and method name.
--keep class com.unicom.docx_unprotect.OutputPlugin { *; }
--keep class com.unicom.docx_unprotect.CopyArgs { *; }
--keep class com.unicom.docx_unprotect.DocumentUriArgs { *; }
+-keep class unicom.studio.docx.unprotect.OutputPlugin { *; }
+-keep class unicom.studio.docx.unprotect.CopyArgs { *; }
+-keep class unicom.studio.docx.unprotect.DocumentUriArgs { *; }

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="DOCX 解锁工具">
+  <defs>
+    <linearGradient id="jade" x2="0.84" y2="1">
+      <stop stop-color="#21795A"/>
+      <stop offset="1" stop-color="#103C30"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#jade)"/>
+  <path d="M77 53h62l32 32v96a10 10 0 0 1-10 10H77a10 10 0 0 1-10-10V63a10 10 0 0 1 10-10Z" fill="#F3FBF6"/>
+  <path d="M139 53v24a8 8 0 0 0 8 8h24Z" fill="#A8D7BF"/>
+  <path d="M92 103h34m-34 23h26m-26 23h15" fill="none" stroke="#32765B" stroke-width="8" stroke-linecap="round"/>
+  <path d="M143 147v-17a19 19 0 0 1 36-9" fill="none" stroke="#186047" stroke-width="20" stroke-linecap="round"/>
+  <path d="M143 147v-17a19 19 0 0 1 36-9" fill="none" stroke="#A6E6C3" stroke-width="10" stroke-linecap="round"/>
+  <rect x="127" y="143" width="69" height="55" rx="13" fill="#A6E6C3" stroke="#186047" stroke-width="7"/>
+  <path d="M162 162a5 5 0 0 0-2.8 9.1v8h5.6v-8a5 5 0 0 0-2.8-9.1Z" fill="#124434"/>
+</svg>

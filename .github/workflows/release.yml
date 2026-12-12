@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TAURI_CLI_VERSION: '2.13.0'
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Verify release tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          config = json.loads(Path("src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+          tag = os.environ["RELEASE_TAG"]
+          version = config["version"]
+          if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag) or tag != f"v{version}":
+              raise SystemExit(f"Release tag {tag!r} must match version {version!r} in tauri.conf.json (vMAJOR.MINOR.PATCH).")
+          PY
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install Rust and Tauri CLI
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable install tauri-cli --version "=$env:TAURI_CLI_VERSION" --locked
+      - name: Test and build Windows x64
+        run: |
+          cargo +stable test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis -- --locked
+      - name: Package portable ZIP and NSIS installer
+        run: |
+          $release = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release'
+          $exe = Join-Path $release 'docx-unprotect.exe'
+          $installers = @(Get-ChildItem -LiteralPath (Join-Path $release 'bundle/nsis') -File -Filter '*.exe')
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf) -or $installers.Count -ne 1) {
+            throw 'Expected one standalone executable and one NSIS installer.'
+          }
+          New-Item -ItemType Directory -Path release-assets | Out-Null
+          $prefix = "release-assets/docx-unprotect-$env:RELEASE_TAG-windows-x64"
+          Compress-Archive -LiteralPath $exe -DestinationPath "$prefix-portable.zip"
+          Copy-Item -LiteralPath $installers[0].FullName -Destination "$prefix-setup.exe"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: windows-release
+          path: release-assets/
+          if-no-files-found: error
+
+  android:
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      ANDROID_NDK_VERSION: '30.0.16248370'
+      ANDROID_BUILD_TOOLS_VERSION: '37.0.0'
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: '27'
+      - uses: android-actions/setup-android@v4.0.4
+        with:
+          log-accepted-android-sdk-licenses: 'false'
+      - name: Prepare Android signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          DOCX_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          DOCX_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          DOCX_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for variable in KEYSTORE_BASE64 DOCX_ANDROID_KEYSTORE_PASSWORD DOCX_ANDROID_KEY_ALIAS DOCX_ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!variable}" ]]; then
+              echo "::error::Missing Android signing secret for $variable. See README."
+              exit 1
+            fi
+          done
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/docx-release.jks"
+      - name: Install Android and Rust build tools
+        run: |
+          set -euo pipefail
+          sdkmanager --version
+          sdkmanager "platforms;android-37.0" "build-tools;$ANDROID_BUILD_TOOLS_VERSION" "ndk;$ANDROID_NDK_VERSION"
+          printf 'NDK_HOME=%s/ndk/%s\n' "$ANDROID_HOME" "$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+          rustup toolchain install stable --profile minimal \
+            --target aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+          cargo +stable install tauri-cli --version "=$TAURI_CLI_VERSION" --locked
+          chmod +x src-tauri/gen/android/gradlew
+      - name: Build signed split APKs
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          DOCX_ANDROID_KEYSTORE: ${{ runner.temp }}/docx-release.jks
+          DOCX_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          DOCX_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          DOCX_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: cargo tauri android build --ci --apk --split-per-abi --target aarch64 armv7 i686 x86_64
+      - name: Verify and name the APKs
+        run: |
+          set -euo pipefail
+          mkdir release-assets
+          tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION"
+          apk_dir=src-tauri/gen/android/app/build/outputs/apk
+          for pair in arm64:arm64-v8a arm:armeabi-v7a x86:x86 x86_64:x86_64; do
+            flavor=${pair%%:*}
+            abi=${pair#*:}
+            apk="$apk_dir/$flavor/release/app-$flavor-release.apk"
+            "$tools/apksigner" verify "$apk"
+            badging=$("$tools/aapt" dump badging "$apk")
+            grep -F "package: name='unicom.studio.docx.unprotect'" <<< "$badging" > /dev/null
+            grep -F "versionName='${RELEASE_TAG#v}'" <<< "$badging" > /dev/null
+            grep -Fx "native-code: '$abi'" <<< "$badging" > /dev/null
+            cp "$apk" "release-assets/docx-unprotect-$RELEASE_TAG-android-$abi.apk"
+          done
+      - name: Remove runner keystore copy
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/docx-release.jks"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: android-release
+          path: release-assets/
+          if-no-files-found: error
+
+  publish:
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: '*-release'
+          path: release-assets
+          merge-multiple: true
+      - name: Publish verified assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          prefix="docx-unprotect-$RELEASE_TAG"
+          assets=("$prefix-windows-x64-portable.zip" "$prefix-windows-x64-setup.exe")
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            assets+=("$prefix-android-$abi.apk")
+          done
+          sha256sum -- "${assets[@]}" > SHA256SUMS.txt
+
+          if existing=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [[ "$existing" != true ]]; then
+              echo "::error::This tag already has a published release. Published assets are left intact."
+              exit 1
+            fi
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" \
+              --notes 'Windows Portable ZIP requires Microsoft Edge WebView2 Runtime. Android users should install the signed APK matching their device ABI.' \
+              --generate-notes
+          fi
+          gh release upload "$RELEASE_TAG" "${assets[@]}" SHA256SUMS.txt --clobber
+          gh release edit "$RELEASE_TAG" --draft=false
