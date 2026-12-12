@@ -47,6 +47,14 @@ jobs:
       RELEASE_TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '26'
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          cache: true
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2.9.3
@@ -96,6 +104,14 @@ jobs:
       RELEASE_TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '26'
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          cache: true
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
       - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
@@ -192,6 +208,14 @@ jobs:
       TAURI_TARGET: x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '26'
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          cache: true
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
       - name: Install Linux build libraries
         id: linux-image
         run: |

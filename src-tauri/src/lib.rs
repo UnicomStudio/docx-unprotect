@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 #[cfg(target_os = "android")]
 use tauri::Manager;
+use tauri::ipc::Channel;
 #[cfg(target_os = "android")]
 use tauri_plugin_fs::FsExt;
 use zip::{ZipArchive, ZipWriter};
@@ -24,7 +25,7 @@ struct ProcessOutcome {
     output: Option<OutputFile>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FileResult {
     path: String,
@@ -36,7 +37,7 @@ struct FileResult {
     output: Option<OutputFile>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct OutputFile {
     name: String,
     path: String,
@@ -381,10 +382,12 @@ fn process_batch(
     options: ProcessOptions,
     read: impl Fn(&str) -> Result<Vec<u8>, String>,
     save: impl Fn(&SelectedDocument, &[u8]) -> Result<OutputFile, String>,
+    mut on_result: impl FnMut(usize, &FileResult),
 ) -> Vec<FileResult> {
     documents
         .iter()
-        .map(|document| {
+        .enumerate()
+        .map(|(index, document)| {
             let result = read(&document.path).and_then(|data| {
                 let transformed = transform_document(&data, options)?;
                 let output = transformed
@@ -398,7 +401,9 @@ fn process_batch(
                     output,
                 })
             });
-            file_result(document, options, result)
+            let result = file_result(document, options, result);
+            on_result(index, &result);
+            result
         })
         .collect()
 }
@@ -461,6 +466,7 @@ async fn process_documents(
     check_only: bool,
     also_untrack: bool,
     output_directory: Option<String>,
+    on_result: Channel<(usize, FileResult)>,
 ) -> Result<Vec<FileResult>, String> {
     if documents.is_empty() {
         return Err("请先选择 DOCX 文件".to_string());
@@ -485,6 +491,10 @@ async fn process_documents(
                 return write_android_copy(&app, directory, document, data);
                 #[cfg(not(target_os = "android"))]
                 write_desktop_copy(Path::new(directory), &output_stem(&document.name), data)
+            },
+            |index, result| {
+                // Losing progress delivery must not interrupt file processing.
+                let _ = on_result.send((index, result.clone()));
             },
         )
     })
@@ -625,24 +635,37 @@ mod tests {
             },
             read,
             |_, _| panic!("detection must never save"),
+            |_, _| {},
         );
         assert_eq!(detected[0].status, "protected");
         assert_eq!(detected[1].status, "failed");
         assert_eq!(detected[2].status, "unprotected");
         assert_eq!(detected[3].status, "unprotected");
 
+        let delivered = std::cell::RefCell::new(Vec::new());
         let results = process_batch(
             &documents,
             ProcessOptions {
                 check_only: false,
                 also_untrack: true,
             },
-            read,
+            |path| {
+                let index = paths
+                    .iter()
+                    .position(|candidate| *candidate == path)
+                    .unwrap();
+                assert_eq!(delivered.borrow().len(), index);
+                read(path)
+            },
             |document, data| {
                 if document.path == "write-failure" {
                     return Err("injected write failure".into());
                 }
                 write_desktop_copy(&directory, &output_stem(&document.name), data)
+            },
+            |index, result| {
+                assert_eq!(result.path, paths[index]);
+                delivered.borrow_mut().push(result.clone());
             },
         );
         assert_eq!(
@@ -654,7 +677,12 @@ mod tests {
                 "modified", "failed", "skipped", "skipped", "failed", "modified", "modified"
             ]
         );
-        assert_eq!(results[4].message, "injected write failure");
+        let delivered = delivered.into_inner();
+        assert_eq!(delivered.len(), paths.len());
+        assert_eq!(delivered[1].status, "failed");
+        assert!(delivered[1].message.contains("不是有效的 DOCX"));
+        assert_eq!(delivered[4].message, "injected write failure");
+        assert_eq!(delivered[5].status, "modified");
         assert_eq!(
             results[0].output.as_ref().unwrap().name,
             "报告-已解锁 (2).docx"

@@ -1,32 +1,36 @@
+import { computed, onMounted, onUnmounted, ref, watch, watchEffect } from "vue";
+
 const themeKey = "docx-unprotect-theme";
-const systemTheme = matchMedia("(prefers-color-scheme: dark)");
-let themePreference = "system";
 
-try {
-  const saved = localStorage.getItem(themeKey);
-  if (saved === "light" || saved === "dark") themePreference = saved;
-} catch {
-  // The theme still works when storage is unavailable.
+function savedTheme() {
+  try {
+    const saved = localStorage.getItem(themeKey);
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // The theme still works when storage is unavailable.
+  }
+  return "system";
 }
 
-function applyTheme() {
-  document.documentElement.dataset.theme = themePreference === "system"
-    ? (systemTheme.matches ? "dark" : "light")
-    : themePreference;
-}
+export function useTheme() {
+  const preference = ref(savedTheme());
+  const systemTheme = matchMedia("(prefers-color-scheme: dark)");
 
-applyTheme();
-systemTheme.addEventListener("change", applyTheme);
-document.addEventListener("DOMContentLoaded", () => {
-  const control = document.querySelector("#theme");
-  control.value = themePreference;
-  control.addEventListener("change", () => {
-    themePreference = control.value;
-    applyTheme();
+  const systemDark = ref(systemTheme.matches);
+  const dark = computed(() => preference.value === "system" ? systemDark.value : preference.value === "dark");
+  const syncSystemTheme = (event) => { systemDark.value = event.matches; };
+
+  watchEffect(() => {
+    document.documentElement.dataset.theme = dark.value ? "dark" : "light";
+  });
+  watch(preference, (value) => {
     try {
-      localStorage.setItem(themeKey, themePreference);
+      localStorage.setItem(themeKey, value);
     } catch {
       // Keep the current window's choice.
     }
   });
-});
+  onMounted(() => systemTheme.addEventListener("change", syncSystemTheme));
+  onUnmounted(() => systemTheme.removeEventListener("change", syncSystemTheme));
+  return { preference, dark };
+}

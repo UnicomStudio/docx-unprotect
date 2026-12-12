@@ -45,10 +45,11 @@ Linux 发行包在 GitHub 的 `ubuntu-latest` 镜像上构建，较旧系统可�
 
 ## 🛠️ 从源码构建
 
-安装 [Rust](https://rustup.rs/) 稳定版，并在项目根目录运行：
+安装 [Rust](https://rustup.rs/) 稳定版和 [Node.js](https://nodejs.org/) 22.12 或更新版本（推荐 Node.js 26 LTS）以及 [pnpm](https://pnpm.io/installation)，并在项目根目录运行：
 
 ```sh
 cargo install tauri-cli --locked
+pnpm install --frozen-lockfile
 ```
 
 [桌面版构建](#桌面版构建) · [Android 版构建](#android-版构建)
@@ -154,7 +155,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 ## 🚀 自动发布 GitHub Release
 
-[发布工作流](.github/workflows/release.yml) 在推送 `main` 时构建各平台，预热 Rust、Tauri CLI 和 Gradle 缓存。Linux 在 `main` 上只编译，缓存按实际 Ubuntu 版本区分。推送版本标签后，所有构建通过才会统一发布 Windows x64 免安装包和安装包、Android 四个正式签名 APK、Linux x64 三种包和 `SHA256SUMS.txt`。
+[发布工作流](.github/workflows/release.yml) 在推送 `main` 时构建各平台，预热 pnpm、Rust、Tauri CLI 和 Gradle 缓存。Linux 在 `main` 上只编译，缓存按实际 Ubuntu 版本区分。推送版本标签后，所有构建通过才会统一发布 Windows x64 免安装包和安装包、Android 四个正式签名 APK、Linux x64 三种包和 `SHA256SUMS.txt`。
 
 Release 正文自动汇总上一个可追溯的正式版本标签到本版之间的提交标题和短 SHA。首次发布会汇总当前标签可达的提交。
 
@@ -191,7 +192,7 @@ Android 应用 ID 为 `unicom.studio.docx.unprotect`。
 ## 🔍 技术栈与工作原理
 
 - [Tauri 2](https://tauri.app/)(Rust 后端 + 系统 WebView 前端)
-- 前端为纯 HTML/CSS/JavaScript,无 npm 依赖、无需构建步骤
+- 前端使用 [Vue 3](https://vuejs.org/)，由 [Vite](https://vite.dev/) 构建。运行 Tauri 开发或打包命令时，会自动启动 Vite 或生成 `dist/`。
 - 通过 `zip` 生成 DOCX 副本，仅修改 `word/settings.xml`，其余 ZIP 条目的压缩数据直接复制
 
 DOCX 是 ZIP 压缩包。工具检测 `word/settings.xml` 中已启用的编辑限制，可选关闭修订跟踪，然后把需要修改的文档导出为解锁副本。正文、样式、媒体等条目的内容随副本保留。仅检测无需选择输出文件夹。

@@ -1,0 +1,3 @@
+# core-js ships the runtime used by Ant Design Vue without its postinstall script.
+allowBuilds:
+  core-js: false
